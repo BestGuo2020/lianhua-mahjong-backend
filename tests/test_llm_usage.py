@@ -6,7 +6,9 @@ import pytest
 from loguru import logger
 
 from app.llm.client import LlmClientError, request_llm_decision
-from app.llm.config import LlmServerConfig
+from app.api.rooms import _llm_providers_public
+from app.llm.config import LlmProvider, LlmServerConfig, default_provider_id
+from app.llm.provider_availability import QUOTA_RETRY_AFTER_S
 
 
 @pytest.fixture
@@ -26,6 +28,45 @@ def _stream(*events: dict) -> httpx.Response:
     body = ''.join(f'data: {json.dumps(event)}\n\n' for event in events)
     return httpx.Response(200, text=body + 'data: [DONE]\n\n',
                           headers={'content-type': 'text/event-stream'})
+
+
+async def test_quota_failure_temporarily_hides_model_from_online_lobby(monkeypatch):
+    default = LlmProvider('default', base_url='https://api.example.com/v1',
+                          api_key='test-quota', model='first-model')
+    other = LlmProvider('other', base_url=default.base_url,
+                        api_key=default.api_key, model='other-model')
+    providers = {provider.provider_id: provider for provider in (default, other)}
+    monkeypatch.setattr('app.llm.config.load_llm_providers', lambda: providers)
+    monkeypatch.setattr('app.api.rooms.load_llm_providers', lambda: providers)
+    monkeypatch.setattr('app.llm.provider_availability._paused_until', {})
+    now = 1000.0
+    monkeypatch.setattr('app.llm.provider_availability.monotonic', lambda: now)
+    responses = iter([
+        {'code': 'rate_limit_exceeded', 'message': 'Too many requests per minute'},
+        {'code': 'insufficient_quota'},
+    ])
+
+    def handler(_request):
+        return httpx.Response(429, json={'error': next(responses)})
+
+    cfg = default.to_config()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr('app.llm.client.get_llm_client', lambda: client)
+        with pytest.raises(LlmClientError) as rate_limit:
+            await request_llm_decision(cfg, 'system', 'user', ['A1'])
+        assert rate_limit.value.kind == LlmClientError.KIND_HTTP
+        assert [provider['id'] for provider in _llm_providers_public()] == ['default', 'other']
+
+        for _ in range(2):
+            with pytest.raises(LlmClientError) as quota:
+                await request_llm_decision(cfg, 'system', 'user', ['A1'])
+            assert quota.value.kind == LlmClientError.KIND_QUOTA
+        assert [provider['id'] for provider in _llm_providers_public()] == ['other']
+        assert default_provider_id() == 'other'
+
+        now += QUOTA_RETRY_AFTER_S
+        assert [provider['id'] for provider in _llm_providers_public()] == ['default', 'other']
+        assert default_provider_id() == 'default'
 
 
 async def test_qwen_tail_usage_is_recorded_for_each_attempt(monkeypatch, usage_records):

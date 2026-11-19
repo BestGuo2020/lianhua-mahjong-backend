@@ -32,6 +32,7 @@ from app.game.remote_player import RemotePlayer
 from app.game.table_interactions import REQUEST_KIND, TableInteractionRelay
 from app.llm.config import (default_provider_id, llm_server_available,
                             load_llm_providers)
+from app.llm.provider_availability import quota_paused
 from app.llm.persona import avatar_url, default_nickname, display_name, provider_folder
 from app.llm.speech_policy import LlmSpeechPolicy, compact_speech_text
 from app.llm.conditional_reasoning import ConditionalReasoningCoordinator
@@ -982,7 +983,7 @@ class RoomSession:
                 controllers.append(seat.controller)
             else:
                 provider = providers.get(self._seat_provider_id(seat_index))
-                if provider is not None:
+                if provider is not None and not quota_paused(provider):
                     style = self._seat_style(seat_index, provider)
                     controllers.append(LLMPlayer(delays=ai_delays, rule_set=self.rules,
                                                  config=provider.to_config(style_override=style),
@@ -1012,7 +1013,7 @@ class RoomSession:
                 })
             else:
                 provider = providers.get(self._seat_provider_id(seat))
-                if provider is not None:
+                if provider is not None and not quota_paused(provider):
                     # LLM 空位：按提供商/策略给出头像与显示名（「昵称（策略）」，
                     # 昵称缺省按供应商推导：DeepSeek=大肥鱼等）
                     style = self._seat_style(seat, provider)

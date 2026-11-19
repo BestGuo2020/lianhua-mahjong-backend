@@ -16,6 +16,7 @@ import httpx
 from loguru import logger
 
 from app.llm.config import LlmServerConfig, llm_semaphore
+from app.llm.provider_availability import is_quota_exhausted, pause_quota, quota_paused
 from app.llm.reasoning_budget import (
     adaptive_reasoning_budget, record_reasoning_length, record_reasoning_success,
 )
@@ -27,6 +28,7 @@ from app.llm.reasoning import (
 
 class LlmClientError(Exception):
     KIND_HTTP = 'http'
+    KIND_QUOTA = 'quota'
     KIND_TIMEOUT = 'timeout'
     KIND_NETWORK = 'network'
     KIND_PARSE = 'parse'
@@ -332,16 +334,21 @@ async def _call_once(cfg: LlmServerConfig, system: str, user: str,
     http_started = False
     try:
         async with llm_semaphore():
+            if quota_paused(cfg):
+                raise LlmClientError(LlmClientError.KIND_QUOTA, '模型额度耗尽，暂由普通 AI 代打')
             http_started = True
             async with client.stream(
                     'POST', endpoint, headers=headers, json=payload,
                     timeout=budget_s) as response:
                 http_status = response.status_code
                 if http_status != 200:
-                    detail = (await response.aread()).decode(errors='replace')[:200]
+                    detail = (await response.aread()).decode(errors='replace')
+                    if is_quota_exhausted(http_status, detail):
+                        pause_quota(cfg)
+                        raise LlmClientError(LlmClientError.KIND_QUOTA, '模型额度耗尽，暂由普通 AI 代打')
                     raise LlmClientError(
                         LlmClientError.KIND_HTTP,
-                        f'HTTP {response.status_code}: {detail}')
+                        f'HTTP {response.status_code}: {detail[:200]}')
                 content_type = response.headers.get('content-type', '')
                 if 'application/json' in content_type.lower():
                     await response.aread()

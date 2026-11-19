@@ -438,6 +438,7 @@ class BloodFlowRoomSession:
         UI 里选「自动选择」就一个 LLM 席位都没有。
         """
         from app.llm.config import default_provider_id, load_llm_providers
+        from app.llm.provider_availability import quota_paused
         # 与经典房间同口径：只有本局真的启用大模型（房间请求 + 服务端有能力）才注册席位。
         providers = load_llm_providers() if self.effective_llm_enabled else {}
         self.llm_seats = {}
@@ -463,7 +464,7 @@ class BloodFlowRoomSession:
             entry = explicit.get(seat) or {}
             provider_id = (entry.get('providerId') or '').strip().lower() or fallback_id
             provider = providers.get(provider_id)
-            if provider is None:
+            if provider is None or quota_paused(provider):
                 # 空位由本地规则 AI 补位：身份用 PLAYER_SEED（对齐经典房间 _seeds），
                 # 不再下发引擎占位名「玩家N」与空头像。
                 seed = PLAYER_SEED[seat]

@@ -422,10 +422,9 @@ async def test_create_room_reclaims_overdue_zombie_rooms(server, fresh_rooms, te
 async def test_room_meta_count(server, fresh_rooms, temp_storage, monkeypatch):
     """GET /api/rooms/meta 返回在册房间数与上限，随建房递增（大厅「剩余房间」数据源）。
 
-    llmAvailable 为服务端能力探测：本用例 monkeypatch 为 False 保证与开发机
+    llmAvailable 为可选提供商探测：本用例固定为空列表，保证与开发机
     backend/.env（可能已配置 LLM）无关。
     """
-    monkeypatch.setattr('app.api.rooms.llm_server_available', lambda: False)
     monkeypatch.setattr('app.api.rooms.load_llm_providers', lambda: {})
     async with httpx.AsyncClient(base_url=server['http']) as http:
         resp = await http.get('/api/rooms/meta')
@@ -807,7 +806,6 @@ async def test_start_with_per_seat_llm_providers(server, fresh_rooms, temp_stora
                             'sk-server-kimi', 'kimi-k2', '稳健', '小K'),
     }
     monkeypatch.setattr('app.api.rooms.load_llm_providers', lambda: providers)
-    monkeypatch.setattr('app.api.rooms.llm_server_available', lambda: True)
     monkeypatch.setattr('app.game.room.load_llm_providers', lambda: providers)
     monkeypatch.setattr('app.game.room.llm_server_available', lambda: True)
     monkeypatch.setattr('app.api.rooms.default_provider_id', lambda: 'ds')

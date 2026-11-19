@@ -33,9 +33,9 @@ from app.game.room import (
     match_phase_of,
     room_registry,
 )
-from app.llm.config import (LLM_STYLES, default_provider_id,
-                            llm_server_available, load_llm_providers)
+from app.llm.config import LLM_STYLES, default_provider_id, load_llm_providers
 from app.llm.persona import avatar_url, default_nickname
+from app.llm.provider_availability import quota_paused
 from app.storage.db import storage
 
 router = APIRouter(prefix='/api/rooms', tags=['rooms'])
@@ -78,6 +78,8 @@ def _llm_providers_public() -> list[dict]:
     """服务端提供商公开信息（不含 key）：房主选择用的 id/名称/模型/风格/昵称/头像。"""
     result = []
     for provider in load_llm_providers().values():
+        if quota_paused(provider):
+            continue
         result.append({
             'id': provider.provider_id,
             'name': provider.name,
@@ -262,12 +264,13 @@ def get_room_meta(_: AuthenticatedUser = Depends(require_wakudemo_login),
     客户端大厅展示「剩余房间」用。先清扫到期房间，保证计数与实际可建槽位一致
     （对齐 create_room 的 ROOM_LIMIT_REACHED 判定）。定义在 /{room_id} 之前，
     避免「meta」被当作房间码匹配。
-    llmProviders：服务端注册的提供商（不含 key），房主建房时按 id 选择。
+    llmProviders：当前可选的服务端提供商（不含 key），房主按 id 选择。
     """
     room_registry.sweep_expired()
+    providers = _llm_providers_public()
     return {'active': room_registry.count(rulesetId), 'max': MAX_ROOMS,
-            'llmAvailable': llm_server_available(),
-            'llmProviders': _llm_providers_public()}
+            'llmAvailable': bool(providers),
+            'llmProviders': providers}
 
 
 @router.get('/{room_id}')
@@ -419,7 +422,8 @@ def reserve_llm_seat(room_id: str, body: LlmSeatReservationRequest) -> dict:
     if provider_id:
         if not room.effective_llm_enabled:
             raise HTTPException(status_code=409, detail={'code': 'LLM_NOT_ENABLED'})
-        if provider_id not in load_llm_providers():
+        provider = load_llm_providers().get(provider_id)
+        if provider is None or quota_paused(provider):
             raise HTTPException(status_code=409, detail={'code': 'INVALID_LLM_SEATS'})
     try:
         room.set_reserved_seat(body.reserveSeat, provider_id or None, body.style)

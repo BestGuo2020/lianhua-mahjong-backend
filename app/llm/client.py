@@ -15,8 +15,10 @@ from urllib.parse import urlsplit
 import httpx
 from loguru import logger
 
-from app.llm.config import LlmServerConfig, llm_semaphore
-from app.llm.provider_availability import is_quota_exhausted, pause_quota, quota_paused
+from app.llm.config import LLM_DECISION_TIMEOUT_S, LlmProvider, LlmServerConfig, llm_semaphore
+from app.llm.provider_availability import (
+    begin_quota_probe, finish_quota_probe, is_quota_exhausted, pause_quota, quota_paused,
+)
 from app.llm.reasoning_budget import (
     adaptive_reasoning_budget, record_reasoning_length, record_reasoning_success,
 )
@@ -245,7 +247,8 @@ async def _call_once(cfg: LlmServerConfig, system: str, user: str,
                      budget_s: Optional[float], max_tokens: Optional[int] = None,
                      strict_length: bool = True, attempt_no: int = 1,
                      reasoning: bool = False,
-                     on_reasoning_progress: Optional[Callable[[], None]] = None) -> str:
+                     on_reasoning_progress: Optional[Callable[[], None]] = None,
+                     *, quota_probe: bool = False) -> str:
     endpoint = _normalize_endpoint(cfg.base_url)
     if endpoint is None:
         raise LlmClientError(LlmClientError.KIND_PARSE, 'baseUrl 非法（userinfo 或协议不支持）')
@@ -334,7 +337,7 @@ async def _call_once(cfg: LlmServerConfig, system: str, user: str,
     http_started = False
     try:
         async with llm_semaphore():
-            if quota_paused(cfg):
+            if not quota_probe and quota_paused(cfg):
                 raise LlmClientError(LlmClientError.KIND_QUOTA, '模型额度耗尽，暂由普通 AI 代打')
             http_started = True
             async with client.stream(
@@ -344,7 +347,8 @@ async def _call_once(cfg: LlmServerConfig, system: str, user: str,
                 if http_status != 200:
                     detail = (await response.aread()).decode(errors='replace')
                     if is_quota_exhausted(http_status, detail):
-                        pause_quota(cfg)
+                        if not quota_probe:
+                            pause_quota(cfg)
                         raise LlmClientError(LlmClientError.KIND_QUOTA, '模型额度耗尽，暂由普通 AI 代打')
                     raise LlmClientError(
                         LlmClientError.KIND_HTTP,
@@ -441,6 +445,27 @@ async def _call_once(cfg: LlmServerConfig, system: str, user: str,
         f'completionTokens={usage.get("completion_tokens")} '
         f'reasoningTokens={details.get("reasoning_tokens")}')
     return message
+
+
+async def probe_llm_quota(provider: LlmProvider) -> None:
+    probe = begin_quota_probe(provider)
+    if probe is None:
+        return
+    recovered = False
+    try:
+        cfg = provider.to_config()
+        timeout = min(cfg.timeout_s, LLM_DECISION_TIMEOUT_S) if cfg.timeout_enabled else LLM_DECISION_TIMEOUT_S
+        call = _call_once(cfg, '只返回 JSON 对象。', '请返回 {"choice":"A1"}。',
+                          budget_s=timeout, quota_probe=True)
+        response = await asyncio.wait_for(call, timeout=timeout)
+        parse_llm_output(response, ['A1'])
+        recovered = True
+    except (LlmClientError, TimeoutError):
+        pass  # 请求超时、上游报错或回复无效时继续隐藏，下个周期再检查。
+    except Exception as exc:
+        logger.bind(llm_provider=provider.provider_id).warning(f'LLM 额度复检失败: {type(exc).__name__}')
+    finally:
+        finish_quota_probe(provider, probe, recovered=recovered)
 
 
 def _feedback_retry(user: str, error: str, legal_ids: list[str]) -> str:

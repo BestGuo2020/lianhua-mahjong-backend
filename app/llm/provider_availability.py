@@ -1,8 +1,9 @@
-"""Record confirmed quota exhaustion from real model requests for the online lobby."""
+"""Keep quota-paused models hidden until an upstream probe succeeds."""
 
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -11,7 +12,15 @@ if TYPE_CHECKING:
     from app.llm.config import LlmProvider, LlmServerConfig
 
 QUOTA_RETRY_AFTER_S = 5 * 60
-_paused_until: dict[tuple[str, bytes, str], float] = {}
+
+
+@dataclass
+class _QuotaPause:
+    probe_after: float
+    probing: bool = False
+
+
+_paused: dict[tuple[str, bytes, str], _QuotaPause] = {}
 _lock = Lock()
 _QUOTA_CODES = re.compile(r'\b(insufficient_quota|billing_hard_limit_reached|insufficient_balance)\b', re.I)
 _RATE_LIMIT = re.compile(
@@ -46,13 +55,46 @@ def _key(provider: 'LlmProvider | LlmServerConfig') -> tuple[str, bytes, str]:
 def quota_paused(provider: 'LlmProvider | LlmServerConfig') -> bool:
     key = _key(provider)
     with _lock:
-        return _paused_until.get(key, 0.0) > monotonic()
+        return key in _paused
 
 
 def pause_quota(provider: 'LlmProvider | LlmServerConfig') -> None:
     key = _key(provider)
     with _lock:
-        now = monotonic()
-        for expired in [key for key, until in _paused_until.items() if until <= now]:
-            del _paused_until[expired]
-        _paused_until[key] = now + QUOTA_RETRY_AFTER_S
+        current = _paused.get(key)
+        _paused[key] = _QuotaPause(monotonic() + QUOTA_RETRY_AFTER_S,
+                                   probing=current.probing if current else False)
+
+
+def _due_pause(key: tuple[str, bytes, str]) -> _QuotaPause | None:
+    pause = _paused.get(key)
+    if pause and not pause.probing and pause.probe_after <= monotonic():
+        return pause
+    return None
+
+
+def quota_probe_due(provider: 'LlmProvider') -> bool:
+    key = _key(provider)
+    with _lock:
+        return _due_pause(key) is not None
+
+
+def begin_quota_probe(provider: 'LlmProvider') -> _QuotaPause | None:
+    key = _key(provider)
+    with _lock:
+        pause = _due_pause(key)
+        if pause:
+            pause.probing = True
+        return pause
+
+
+def finish_quota_probe(provider: 'LlmProvider', probe: _QuotaPause, *, recovered: bool) -> None:
+    key = _key(provider)
+    with _lock:
+        current = _paused[key]
+        # A quota failure from an older in-flight game request can arrive during the probe.
+        if current is probe and recovered:
+            del _paused[key]
+        else:
+            current.probing = False
+            current.probe_after = monotonic() + QUOTA_RETRY_AFTER_S

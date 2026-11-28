@@ -13,6 +13,7 @@ from typing import Any, Optional
 from fastapi import HTTPException, Request
 
 from app.auth.wakudemo import get_wakudemo_oauth_service, request_session_id
+from app.auth.bilitoy import TOKEN_PREFIX, is_bilitoy_origin, read_bilitoy_guest
 
 AUTH_REQUIRED = 'AUTH_REQUIRED'
 
@@ -24,10 +25,21 @@ class AuthenticatedUser:
     uid: str
     display_name: Optional[str]
     avatar_url: Optional[str]
+    bilitoy: bool = False
 
     @property
     def player_id(self) -> str:
-        return f'wakudemo-{self.uid}'
+        return f'{"bilitoy" if self.bilitoy else "wakudemo"}-{self.uid}'
+
+
+async def require_room_login(request: Request) -> AuthenticatedUser:
+    auth = request.headers.get('authorization', '')
+    if is_bilitoy_origin(request.headers.get('origin')) or auth.lower().startswith(f'bearer {TOKEN_PREFIX}'):
+        uid = read_bilitoy_guest(request)
+        if uid is None:
+            raise HTTPException(status_code=401, detail={'code': AUTH_REQUIRED})
+        return AuthenticatedUser(uid, f'牌友 {uid[:6]}', None, bilitoy=True)
+    return await require_wakudemo_login(request)
 
 
 async def require_wakudemo_login(request: Request) -> AuthenticatedUser:

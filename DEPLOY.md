@@ -115,6 +115,21 @@ WakuDemo 跨站 Cookie 在部分浏览器会受第三方 Cookie 策略影响，�
 配置到 Uvicorn `FORWARDED_ALLOW_IPS`。无法可靠恢复客户端 IP 时，应在网关限流并设置
 `WAKUDEMO_LOGIN_RATE_LIMIT_PER_MINUTE=0`，不要盲目信任 `*`。
 
+### BiliToy 好友房
+
+在后端运行环境配置 `BILITOY_SESSION_SECRET`（至少 32 字节的随机值，可用
+`python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成），并通过
+`BILITOY_ORIGINS` 设置作品运行页面的精确 Origin。默认是 `https://www.bilibilitoy.com`。
+密钥仅放在后端，所有用于同一套房间服务的实例使用同一个值。留空会关闭游客入口。
+
+反向代理需将 `/api/bilitoy/session`、`/api/rooms` 和 `/ws/room/` 转发至同一个后端，
+并保留 WebSocket Upgrade 与原始 Origin。上线时可在网关对游客会话与建房入口按来源 IP 限流。
+Toy 端使用 `pnpm build:bilitoy` 生成 `dist-bilitoy/`，`VITE_API_BASE` 继续指定 HTTPS 后端。
+
+先在测试 Toy 中用 App 实测页面 Origin、建房、入座、WSS 和断线恢复。
+本地跨域联调时，将开发前端的精确 Origin 加入 `BILITOY_ORIGINS`，让
+`VITE_API_BASE` 直接指向不同端口的后端，以保留浏览器的跨域 Origin 头。
+
 ### 单机 LLM 透传通道（无 CORS 的供应商）
 
 单机的大模型是**浏览器直连供应商**，而千问 Token Plan / Coding Plan 端点对预检

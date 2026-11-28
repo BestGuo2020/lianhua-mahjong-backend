@@ -1657,11 +1657,12 @@ class RoomRegistry:
         self._maybe_sweep()
         return self._rooms.get(room_id)
 
-    def count(self, ruleset_id: Optional[str] = None) -> int:
+    def count(self, ruleset_id: Optional[str] = None, *, bilitoy_only: bool | None = None) -> int:
         """当前在册房间数；指定玩法时只统计该玩法的名额。"""
-        if ruleset_id is None:
+        if ruleset_id is None and bilitoy_only is None:
             return len(self._rooms)
-        return sum(room.ruleset_id == ruleset_id
+        return sum((ruleset_id is None or room.ruleset_id == ruleset_id)
+                   and (bilitoy_only is None or getattr(room, 'bilitoy_only', False) == bilitoy_only)
                    for room in list(self._rooms.values()))
 
     def find_room_by_player(self, player_id: str) -> Optional[RoomSession]:

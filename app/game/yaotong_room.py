@@ -118,6 +118,7 @@ class YaotongRoomSession:
         llm_enabled: bool = False,
         match_length: int = 4,
         yaotong_mode: str = 'easy',
+        bilitoy_only: bool = False,
     ):
         self.room_id = room_id
         self.mode = mode
@@ -126,6 +127,7 @@ class YaotongRoomSession:
         self.ruleset_id = ruleset_id
         self.match_length = match_length
         self.yaotong_mode = yaotong_mode if yaotong_mode in ('easy', 'hard') else 'easy'
+        self.bilitoy_only = bilitoy_only
         self.storage = storage
         self.llm_enabled = bool(llm_enabled)
         self.llm_seats: dict[int, YaotongDiscardAgent] = {}

@@ -15,6 +15,7 @@ Phase 6 起房间生命周期由本层接管：
 
 import os
 import secrets
+from contextlib import nullcontext
 from threading import Lock
 from typing import Literal, Optional
 
@@ -22,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from app.api.deps import AuthenticatedUser, require_wakudemo_login
+from app.api.deps import AuthenticatedUser, require_room_login
 from app.game.anime_characters import resolve_anime_character_id
 from app.game.manager import PLAY_PACE
 from app.game.room import (
@@ -61,6 +62,13 @@ def _new_room_id() -> str:
 def _room_or_404(room_id: str) -> RoomSession:
     room = room_registry.get(room_id)
     if room is None:
+        raise HTTPException(status_code=404, detail={'code': 'ROOM_NOT_FOUND'})
+    return room
+
+
+def _player_room(room_id: str, user: AuthenticatedUser) -> RoomSession:
+    room = _room_or_404(room_id)
+    if getattr(room, 'bilitoy_only', False) != user.bilitoy:
         raise HTTPException(status_code=404, detail={'code': 'ROOM_NOT_FOUND'})
     return room
 
@@ -158,6 +166,7 @@ class CreateRoomRequest(BaseModel):
     yaotongMode: Literal['easy', 'hard'] = 'easy'
     # 空座 AI 补位是否使用大模型（服务端未配置时静默降级为 False）
     llmEnabled: bool = False
+    characterId: Optional[str] = Field(default=None, max_length=64)
 
 
 class JoinRequest(BaseModel):
@@ -203,7 +212,7 @@ class LlmSeatReservationRequest(BaseModel):
 
 @router.post('')
 def create_room(body: CreateRoomRequest,
-                user: AuthenticatedUser = Depends(require_wakudemo_login)) -> dict:
+                user: AuthenticatedUser = Depends(require_room_login)) -> dict:
     """创建房间（需登录）。同一房间码唯一，重复创建 → ROOM_EXISTS。
 
     联机身份由登录会话推导（wakudemo-<uid>），客户端 playerId 不再参与身份判定。
@@ -212,7 +221,9 @@ def create_room(body: CreateRoomRequest,
     房间数上限：先清扫到期房间（绕过惰性节流，确保到期房释放槽位），
     该玩法在册房间已达 MAX_ROOMS → ROOM_LIMIT_REACHED，其他玩法不占用其名额。
     """
-    if room_registry.find_room_by_player(user.player_id) is not None:
+    if user.bilitoy and (body.rulesetId != 'yaotong' or body.llmEnabled):
+        raise HTTPException(status_code=403, detail={'code': 'BILITOY_ROOM_ONLY'})
+    if not user.bilitoy and room_registry.find_room_by_player(user.player_id) is not None:
         raise HTTPException(status_code=409, detail={'code': 'ALREADY_IN_ROOM'})
     room_registry.sweep_expired()
     # 顺带收尾「任务已死」的僵尸对局房：否则它们既不参与 TTL 回收（playing 豁免）
@@ -229,7 +240,14 @@ def create_room(body: CreateRoomRequest,
     else:
         match_length = 4 if body.mode == 'east' else 8
     with _room_creation_lock:
-        if room_registry.count(body.rulesetId) >= MAX_ROOMS:
+        if user.bilitoy and (occupied := room_registry.find_room_by_player(user.player_id)) is not None:
+            creator = occupied.seats[occupied.creator_seat] if occupied.creator_seat is not None else None
+            if creator is None or creator.player_id != user.player_id:
+                raise HTTPException(status_code=409, detail={'code': 'ALREADY_IN_ROOM'})
+            # 建房响应在网络中丢失时，重试可取回已经签发的房间与座位。
+            joined = _join_player(occupied, user, '玩家', body.characterId)
+            return {**_room_response(occupied), 'joined': joined}
+        if room_registry.count(body.rulesetId, bilitoy_only=user.bilitoy) >= MAX_ROOMS:
             raise HTTPException(status_code=409, detail={'code': 'ROOM_LIMIT_REACHED'})
         room_id = _new_room_id()
         try:
@@ -239,21 +257,26 @@ def create_room(body: CreateRoomRequest,
                 room_id, mode=body.mode, capacity=body.capacity, storage=storage,
                 pace=PLAY_PACE, ruleset_id=body.rulesetId,
                 llm_enabled=body.llmEnabled, match_length=match_length,
-                yaotong_mode=body.yaotongMode)
+                yaotong_mode=body.yaotongMode,
+                **({'bilitoy_only': True} if user.bilitoy else {}))
         except RoomError as exc:
             logger.bind(room_id=room_id).warning(f"创建房间失败 {exc}")
             raise HTTPException(status_code=409, detail={'code': str(exc)})
-    storage.create_room(
-        room_id, body.mode, body.capacity, body.rulesetId, match_length)
-    storage.update_room_status(room_id, 'lobby')
+        try:
+            storage.create_room(room_id, body.mode, body.capacity, body.rulesetId, match_length)
+            storage.update_room_status(room_id, 'lobby')
+            joined = _join_player(room, user, '玩家', body.characterId) if user.bilitoy else None
+        except Exception:
+            room_registry.remove(room_id)
+            raise
     logger.bind(room_id=room_id).info(
         f"创建房间 mode={body.mode} capacity={body.capacity} "
         f"ruleset={body.rulesetId} matchLength={match_length}")
-    return _room_response(room)
+    return {**_room_response(room), **({'joined': joined} if joined is not None else {})}
 
 
 @router.get('/meta')
-def get_room_meta(_: AuthenticatedUser = Depends(require_wakudemo_login),
+def get_room_meta(user: AuthenticatedUser = Depends(require_room_login),
                   rulesetId: RoomRulesetId = 'lotus-classic') -> dict:
     """玩法房间容量（需登录）：active = 该玩法在册房间数，max = 该玩法上限。
 
@@ -265,20 +288,25 @@ def get_room_meta(_: AuthenticatedUser = Depends(require_wakudemo_login),
     llmProviders：服务端注册的提供商（不含 key），房主建房时按 id 选择。
     """
     room_registry.sweep_expired()
-    return {'active': room_registry.count(rulesetId), 'max': MAX_ROOMS,
+    if user.bilitoy:
+        if rulesetId != 'yaotong':
+            raise HTTPException(status_code=403, detail={'code': 'BILITOY_ROOM_ONLY'})
+        return {'active': room_registry.count(rulesetId, bilitoy_only=True), 'max': MAX_ROOMS,
+                'llmAvailable': False, 'llmProviders': []}
+    return {'active': room_registry.count(rulesetId, bilitoy_only=False), 'max': MAX_ROOMS,
             'llmAvailable': llm_server_available(),
             'llmProviders': _llm_providers_public()}
 
 
 @router.get('/{room_id}')
 def get_room(room_id: str,
-             _: AuthenticatedUser = Depends(require_wakudemo_login)) -> dict:
-    return _room_response(_room_or_404(room_id))
+             user: AuthenticatedUser = Depends(require_room_login)) -> dict:
+    return _room_response(_player_room(room_id, user))
 
 
 @router.post('/{room_id}/join')
 def join_room(room_id: str, body: JoinRequest,
-              user: AuthenticatedUser = Depends(require_wakudemo_login)) -> dict:
+              user: AuthenticatedUser = Depends(require_room_login)) -> dict:
     """加入（需登录）：占第一个空座并签发 rejoinCode（写 room_seats / players 落库）。
 
     联机身份由登录会话推导（wakudemo-<uid>），客户端 playerId 忽略。
@@ -287,7 +315,14 @@ def join_room(room_id: str, body: JoinRequest,
     新玩家仅可加入大厅（lobby）与已结束（finished）房间；原账号可在
     对局中（playing）取回已有座位与重进码，不会重复占座。
     """
-    room = _room_or_404(room_id)
+    room = _player_room(room_id, user)
+    with _room_creation_lock if user.bilitoy else nullcontext():
+        return _join_player(room, user, body.nickname, body.characterId)
+
+
+def _join_player(room: RoomSession, user: AuthenticatedUser, nickname: str,
+                 requested_character: str | None) -> dict:
+    room_id = room.room_id
     # 同一账号回到原房间时取回原座位与重进码；仍禁止跨房占座。
     occupied_room = room_registry.find_room_by_player(user.player_id)
     if occupied_room is not None and occupied_room is not room:
@@ -297,9 +332,10 @@ def join_room(room_id: str, body: JoinRequest,
         raise HTTPException(status_code=409, detail={'code': 'ROOM_CLOSED'})
     preferred_avatar = _safe_avatar_url(user.avatar_url)
     try:
-        character_id = resolve_anime_character_id(body.characterId)
+        character_id = resolve_anime_character_id(requested_character)
         seat, is_rejoin, state = room.join_or_rejoin(
-            body.nickname, player_id=user.player_id, character_id=character_id,
+            user.display_name if user.bilitoy and user.display_name else nickname,
+            player_id=user.player_id, character_id=character_id,
             avatar=preferred_avatar)
     except RoomError as exc:
         logger.bind(room_id=room_id).warning(f"加入房间失败 {exc}")
@@ -367,14 +403,14 @@ def ready_room(room_id: str, body: SeatActionRequest) -> dict:
 
 @router.post('/{room_id}/start')
 async def start_room(room_id: str, body: Optional[StartRoomRequest] = None,
-                     user: AuthenticatedUser = Depends(require_wakudemo_login)) -> dict:
+                     user: AuthenticatedUser = Depends(require_room_login)) -> dict:
     """开局：所有已占（真人）座位 ready 后触发，独立 game_task 驱动整场。
 
     async 以便 game_task 创建在事件循环线程（与 WS 处理器一致）。
     body.llmSeats：每座位引用服务端提供商 id + 策略（空 = 用服务端默认）；
     未知 id / 重复座位 → 409 INVALID_LLM_SEATS（key 全在服务端，不涉及回显）。
     """
-    room = _room_or_404(room_id)
+    room = _player_room(room_id, user)
     creator = room.seats[room.creator_seat] if room.creator_seat is not None else None
     if creator is None or creator.player_id != user.player_id:
         raise HTTPException(status_code=403, detail={'code': 'NOT_CREATOR'})
@@ -387,6 +423,8 @@ async def start_room(room_id: str, body: Optional[StartRoomRequest] = None,
         for item in (body.llmSeats if body else [])
     ]
     if entries:
+        if user.bilitoy:
+            raise HTTPException(status_code=403, detail={'code': 'BILITOY_ROOM_ONLY'})
         providers = load_llm_providers()
         seats = [entry['seat'] for entry in entries]
         if len(set(seats)) != len(seats) \

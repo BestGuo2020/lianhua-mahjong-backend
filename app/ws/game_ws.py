@@ -15,6 +15,7 @@ import time
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from loguru import logger
+from app.auth.bilitoy import is_bilitoy_origin
 
 from app.game.room import (
     RoomError,
@@ -39,12 +40,16 @@ async def _sender(queue: asyncio.Queue, websocket: WebSocket, room_id: str, seat
 
 @router.websocket('/ws/room/{room_id}')
 async def game_ws(websocket: WebSocket, room_id: str) -> None:
+    room = room_registry.get(room_id)
+    if room is not None and getattr(room, 'bilitoy_only', False) and not is_bilitoy_origin(
+            websocket.headers.get('origin')):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     start = time.perf_counter()
 
     rejoin_code = (websocket.query_params.get('rejoin_code') or '').strip()
 
-    room = room_registry.get(room_id)
     if room is None:
         logger.bind(room_id=room_id).warning("WS 握手拒绝 ROOM_NOT_FOUND")
         await websocket.send_json({'kind': 'rejoin_err', 'code': 'ROOM_NOT_FOUND'})

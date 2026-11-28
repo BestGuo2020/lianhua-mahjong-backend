@@ -15,11 +15,12 @@ Phase 6 起房间生命周期由本层接管：
 
 import os
 import secrets
+from collections.abc import Iterable
 from contextlib import nullcontext
 from threading import Lock
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from loguru import logger
 from pydantic import BaseModel, Field
 
@@ -34,9 +35,10 @@ from app.game.room import (
     match_phase_of,
     room_registry,
 )
-from app.llm.config import (LLM_STYLES, default_provider_id,
-                            llm_server_available, load_llm_providers)
+from app.llm.client import probe_llm_quota
+from app.llm.config import LLM_STYLES, LlmProvider, default_provider_id, load_llm_providers
 from app.llm.persona import avatar_url, default_nickname
+from app.llm.provider_availability import quota_paused, quota_probe_due
 from app.storage.db import storage
 
 router = APIRouter(prefix='/api/rooms', tags=['rooms'])
@@ -82,10 +84,12 @@ def _safe_avatar_url(value: str | None) -> str:
     return value
 
 
-def _llm_providers_public() -> list[dict]:
+def _llm_providers_public(providers: Iterable[LlmProvider]) -> list[dict]:
     """服务端提供商公开信息（不含 key）：房主选择用的 id/名称/模型/风格/昵称/头像。"""
     result = []
-    for provider in load_llm_providers().values():
+    for provider in providers:
+        if quota_paused(provider):
+            continue
         result.append({
             'id': provider.provider_id,
             'name': provider.name,
@@ -276,7 +280,8 @@ def create_room(body: CreateRoomRequest,
 
 
 @router.get('/meta')
-def get_room_meta(user: AuthenticatedUser = Depends(require_room_login),
+def get_room_meta(background_tasks: BackgroundTasks,
+                  user: AuthenticatedUser = Depends(require_room_login),
                   rulesetId: RoomRulesetId = 'lotus-classic') -> dict:
     """玩法房间容量（需登录）：active = 该玩法在册房间数，max = 该玩法上限。
 
@@ -285,17 +290,22 @@ def get_room_meta(user: AuthenticatedUser = Depends(require_room_login),
     客户端大厅展示「剩余房间」用。先清扫到期房间，保证计数与实际可建槽位一致
     （对齐 create_room 的 ROOM_LIMIT_REACHED 判定）。定义在 /{room_id} 之前，
     避免「meta」被当作房间码匹配。
-    llmProviders：服务端注册的提供商（不含 key），房主建房时按 id 选择。
+    llmProviders：当前可选的服务端提供商（不含 key），房主按 id 选择。
     """
     room_registry.sweep_expired()
-    if user.bilitoy:
+    if getattr(user, 'bilitoy', False):
         if rulesetId != 'yaotong':
             raise HTTPException(status_code=403, detail={'code': 'BILITOY_ROOM_ONLY'})
         return {'active': room_registry.count(rulesetId, bilitoy_only=True), 'max': MAX_ROOMS,
                 'llmAvailable': False, 'llmProviders': []}
+    providers = load_llm_providers().values()
+    for provider in providers:
+        if quota_probe_due(provider):
+            background_tasks.add_task(probe_llm_quota, provider)
+    public_providers = _llm_providers_public(providers)
     return {'active': room_registry.count(rulesetId, bilitoy_only=False), 'max': MAX_ROOMS,
-            'llmAvailable': llm_server_available(),
-            'llmProviders': _llm_providers_public()}
+            'llmAvailable': bool(public_providers),
+            'llmProviders': public_providers}
 
 
 @router.get('/{room_id}')
@@ -457,7 +467,8 @@ def reserve_llm_seat(room_id: str, body: LlmSeatReservationRequest) -> dict:
     if provider_id:
         if not room.effective_llm_enabled:
             raise HTTPException(status_code=409, detail={'code': 'LLM_NOT_ENABLED'})
-        if provider_id not in load_llm_providers():
+        provider = load_llm_providers().get(provider_id)
+        if provider is None or quota_paused(provider):
             raise HTTPException(status_code=409, detail={'code': 'INVALID_LLM_SEATS'})
     try:
         room.set_reserved_seat(body.reserveSeat, provider_id or None, body.style)

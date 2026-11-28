@@ -38,6 +38,9 @@ def test_bilitoy_guest_room_and_reconnect(monkeypatch, fresh_rooms):
         assert client.get('/api/rooms/meta?rulesetId=yaotong', headers=ORIGIN_HEADER).status_code == 401
 
         owner = guest()
+        meta = client.get('/api/rooms/meta?rulesetId=yaotong', headers=owner)
+        assert meta.status_code == 200, meta.text
+        assert meta.json()['llmProviders'] == []
         room_request = {'rulesetId': 'yaotong', 'characterId': 'deepseek'}
         assert client.post('/api/rooms', headers=owner, json={}).status_code == 403
         assert client.post('/api/rooms', headers=owner, json={

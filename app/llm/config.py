@@ -12,6 +12,7 @@ import os
 import re
 from typing import Optional
 
+from app.llm.provider_availability import quota_paused
 from app.llm.reasoning import PROVIDER_TYPES, infer_provider_type, resolve_reasoning_policy
 
 ENABLED_KEY = 'LLM_ENABLED'
@@ -198,8 +199,9 @@ def load_llm_providers() -> dict[str, LlmProvider]:
 
 
 def default_provider_id() -> Optional[str]:
-    """服务端默认提供商：显式 id=default 优先，否则注册表第一个。"""
-    providers = load_llm_providers()
+    """服务端默认提供商：可用的 id=default 优先，否则取第一个可用提供商。"""
+    providers = {key: provider for key, provider in load_llm_providers().items()
+                 if not quota_paused(provider)}
     if 'default' in providers:
         return 'default'
     return next(iter(providers), None)
